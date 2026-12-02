@@ -77,6 +77,7 @@ Trials without a trajectory (for example Aider, or a trial that failed before th
 - When no model call in a trajectory has token usage, the trial's totals from Harbor go on the root observation instead ("per trial" above).
 - The comment on each reward score summarizes the verifier's test report (`verifier/ctrf.json`): how many tests passed and why each failed one failed. Without a report, it is the end of the test output.
 - IDs are deterministic: re-sending a job updates the same traces, dataset items and scores.
+- With several attempts per task (`harbor run -k`), every attempt is part of the run and its run-level scores, but Langfuse's comparison view shows only the latest attempt per task. Showing every attempt is on the Langfuse roadmap.
 - A dataset item is only written when it is new or its task changed. Its instruction is the task's `instruction.md`; an agent's first message is only used for an item that has no instruction yet, and a trial without a trajectory never removes one.
 - The dataset name leaves out the dataset version, so all versions of a Harbor dataset share one Langfuse dataset.
 - Spans are sent with `x-langfuse-ingestion-version: 4`, which Langfuse needs to create experiment runs from OpenTelemetry spans.
