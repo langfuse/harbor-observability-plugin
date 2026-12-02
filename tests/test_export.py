@@ -401,4 +401,15 @@ def test_model_calls_that_request_tools_get_them_as_output(tmp_path, server):
     assert first["role"] == "assistant" and first["content"] is None
     assert first["tool_calls"] == [{"id": "c1", "type": "function",
                                     "function": {"name": "bash_command", "arguments": '{"keystrokes": "echo hi > hello.txt\\n"}'}}]
-    assert llm[1]["output.value"] == "Done."  # a step without tool calls keeps its text
+    assert json.loads(llm[1]["output.value"]) == {"role": "assistant", "content": "Done."}
+
+
+def test_each_model_call_input_is_the_conversation_so_far(tmp_path, server):
+    # Langfuse's session transcript links model calls whose input repeats the earlier turns.
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), trial(tmp_path), job_name="j")
+    llm = [attrs(s) for s in spans_sent(calls) if attrs(s).get("openinference.span.kind") == "LLM"]
+    first, second = (json.loads(a["input.value"]) for a in llm)
+    assert first == [{"role": "user", "content": "Create hello.txt"}]
+    assert second == [*first, json.loads(llm[0]["output.value"]),
+                      {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
