@@ -329,3 +329,62 @@ def test_another_agents_first_message_does_not_replace_the_instruction(tmp_path,
     other["steps"][0]["message"] = "<environment_context><cwd>/app</cwd></environment_context>"
     export_trial(client, trial(tmp_path, "hello-world__b", trajectory=other), job_name="my-job")
     assert [i["input"]["instruction"] for i in posts(calls, "/api/public/dataset-items")] == ["Create hello.txt"]
+
+
+AGENT_RESULT = {"n_input_tokens": 5000, "n_output_tokens": 300, "n_cache_tokens": 4000, "cost_usd": 0.0123}
+
+
+def with_agent_result(d: Path) -> Path:
+    result = json.loads((d / "result.json").read_text())
+    result["agent_result"] = AGENT_RESULT
+    (d / "result.json").write_text(json.dumps(result))
+    return d
+
+
+def test_trial_cost_goes_on_the_root_when_model_calls_record_no_usage(tmp_path, server):
+    # Goose and the OpenHands SDK write model calls without token counts; Harbor still knows the trial's totals.
+    traj = json.loads(json.dumps(TRAJECTORY))
+    traj.pop("final_metrics")
+    for step in traj["steps"]:
+        step.pop("metrics", None)
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), with_agent_result(trial(tmp_path, trajectory=traj)), job_name="j")
+    spans = spans_sent(calls)
+    root = attrs(next(s for s in spans if not s.parent_span_id))
+    assert root["llm.cost.total"] == 0.0123
+    assert (root["llm.token_count.prompt"], root["llm.token_count.completion"]) == (5000, 300)
+    assert root["llm.token_count.prompt_details.cache_read"] == 4000
+    assert not [a for s in spans if s.parent_span_id for a in attrs(s) if a.startswith(("llm.cost", "llm.token_count"))]
+
+
+def test_trial_cost_is_not_added_when_model_calls_record_usage(tmp_path, server):
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), with_agent_result(trial(tmp_path)), job_name="j")
+    root = attrs(next(s for s in spans_sent(calls) if not s.parent_span_id))
+    assert not [k for k in root if k.startswith(("llm.cost", "llm.token_count"))]  # counted once, on the model calls
+
+
+def test_reward_score_comment_lists_the_failed_tests(tmp_path, server):
+    d = trial(tmp_path, reward=0.0)
+    (d / "verifier").mkdir()
+    (d / "verifier/ctrf.json").write_text(json.dumps({"results": {
+        "summary": {"tests": 2, "passed": 1, "failed": 1},
+        "tests": [{"name": "test_outputs.py::test_file_exists", "status": "passed"},
+                  {"name": "test_outputs.py::test_content", "status": "failed",
+                   "message": "The test failed in the call phase due to an assertion error",
+                   "trace": "def test_content():\n>       assert read() == 'hi'\nE       AssertionError: wrong text\n"
+                            "E       assert 'ho' == 'hi'"}]}}))
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), d, job_name="j")
+    score = next(s for s in posts(calls, "/api/public/scores") if s["name"] == "reward")
+    assert score["comment"] == "1/2 tests passed.\nFailed:\n- test_content: AssertionError: wrong text"
+
+
+def test_reward_score_comment_falls_back_to_the_end_of_the_test_output(tmp_path, server):
+    d = trial(tmp_path)
+    (d / "verifier").mkdir()
+    (d / "verifier/test-stdout.txt").write_text("installing...\n" * 1000 + "all checks passed\n")
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), d, job_name="j")
+    comment = next(s for s in posts(calls, "/api/public/scores") if s["name"] == "reward")["comment"]
+    assert comment.startswith("...") and comment.endswith("all checks passed") and len(comment) <= 3000

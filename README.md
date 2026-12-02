@@ -8,7 +8,7 @@ A [Harbor](https://github.com/harbor-framework/harbor) plugin that sends agent e
 | task            | dataset item, the same in every job                                              |
 | job             | one experiment run per agent and model (per dataset if the job has several)     |
 | trial           | trace: one generation per model call, one tool observation per tool call         |
-| verifier reward | score on the trace, plus `mean_<reward>` and `error_rate` on the run             |
+| verifier reward | score on the trace with the test results as its comment, plus `mean_<reward>` and `error_rate` on the run |
 
 Because a task maps to the same dataset item in every job, you can compare runs task by task in Langfuse.
 
@@ -65,8 +65,8 @@ Traces are built from the trajectory the agent writes (`agent/trajectory.json`),
 | ---------------------------------------- | ----------- | --------------- |
 | Claude Code, Codex, OpenCode, Terminus-2 | yes         | yes             |
 | mini-SWE-agent                           | inputs only | yes             |
-| OpenHands SDK                            | yes         | no              |
-| Goose                                    | no          | no              |
+| OpenHands SDK                            | yes         | per trial       |
+| Goose                                    | no          | per trial       |
 
 Trials without a trajectory (for example Aider, or a trial that failed before the agent ran) appear as a single observation, so they still count in the run. The trace of a failed trial is marked as an error, with or without a trajectory. Trajectories don't record tool call durations.
 
@@ -74,6 +74,8 @@ Trials without a trajectory (for example Aider, or a trial that failed before th
 
 - Traces use the `sdk-experiment` environment, like experiments run with the Langfuse SDK.
 - Agent spans repeat the token usage and cost of their model calls. The plugin removes usage from all non-model spans so Langfuse doesn't count it twice.
+- When no model call in a trajectory has token usage, the trial's totals from Harbor go on the root observation instead ("per trial" above).
+- The comment on each reward score summarizes the verifier's test report (`verifier/ctrf.json`): how many tests passed and why each failed one failed. Without a report, it is the end of the test output.
 - IDs are deterministic: re-sending a job updates the same traces, dataset items and scores.
 - A dataset item is only written when it is new or its task changed. Its instruction is the task's `instruction.md`; an agent's first message is only used for an item that has no instruction yet, and a trial without a trajectory never removes one.
 - The dataset name leaves out the dataset version, so all versions of a Harbor dataset share one Langfuse dataset.
