@@ -413,3 +413,20 @@ def test_each_model_call_input_is_the_conversation_so_far(tmp_path, server):
     assert first == [{"role": "user", "content": "Create hello.txt"}]
     assert second == [*first, json.loads(llm[0]["output.value"]),
                       {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+
+
+def test_clean_tool_output_drops_what_claude_code_trajectories_repeat():
+    from harbor_langfuse.export import clean_tool_output
+
+    out = "Updated 1 path\n* f4d0255 Merge"
+    assert clean_tool_output(f'{out}\n\n[stdout]\n{out}\n[metadata] {{"noOutputExpected": false}}') == out
+    both = "(92.5, 7)\nShell cwd was reset to /app"
+    assert clean_tool_output(f"{both}\n\n[stdout]\n(92.5, 7)\n[stderr]\n\nShell cwd was reset to /app\n"
+                             '[metadata] {"noOutputExpected": false}') == both
+    failed = "Exit code 1\nCONFLICT\n\n[error] tool reported failure"
+    assert clean_tool_output(failed) == failed  # an error is kept
+    written = 'File created\n\n[metadata] {"type": "create", "filePath": "/app/hello.txt"}'
+    assert clean_tool_output(written) == written  # metadata with information is kept
+    other = "short\n\n[stdout]\nsomething else"
+    assert clean_tool_output(other) == other  # a section that repeats nothing is kept
+    assert clean_tool_output("plain output") == "plain output"

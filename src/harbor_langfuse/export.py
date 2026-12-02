@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -183,6 +184,37 @@ def _message_text(message) -> str:
         return json.dumps(message, default=str)
 
 
+_SECTION = re.compile(r"^\[(stdout|stderr)\]\n|^\[(metadata|error)\] ", re.MULTILINE)
+_NO_INFORMATION = {"metadata": '{"noOutputExpected": false}'}
+
+
+def clean_tool_output(text: str) -> str:
+    """Drops what Harbor's Claude Code trajectories repeat after a tool's output.
+
+    Such a result is the output, then "[stdout]" and "[stderr]" sections with the same text,
+    and "[metadata] {...}". A [stdout] or [stderr] section is dropped only when the text above
+    it already contains it, and the metadata only when it says nothing; [error] and other
+    metadata stay."""
+    if not isinstance(text, str):
+        return text
+    first = _SECTION.search(text)
+    if first is None or first.start() == 0:
+        return text
+    head = text[: first.start()].rstrip("\n")
+    marks = list(_SECTION.finditer(text, first.start()))
+    kept = []
+    for i, mark in enumerate(marks):
+        name = mark.group(1) or mark.group(2)
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        body = text[mark.end():end].strip("\n")
+        if name in ("stdout", "stderr") and body.strip() in head:
+            continue
+        if _NO_INFORMATION.get(name) == body.strip():
+            continue
+        kept.append(text[mark.start():end].strip("\n"))
+    return "\n\n".join([head, *kept])
+
+
 def _assistant_message(step: dict) -> dict | None:
     """A step's model response as a chat message: its text and the tools it called."""
     message = {"role": "assistant", "content": _message_text(step.get("message")) or None}
@@ -204,7 +236,7 @@ def _result_messages(step: dict, call_ids: set) -> list[dict]:
     """What the harness sent back after a step: tool results, or feedback such as a parse error."""
     out = []
     for result in (step.get("observation") or {}).get("results") or []:
-        content = _message_text(result.get("content"))[:TOOL_RESULT_LIMIT]
+        content = clean_tool_output(_message_text(result.get("content")))[:TOOL_RESULT_LIMIT]
         call_id = result.get("source_call_id")
         if call_id and call_id in call_ids:
             out.append({"role": "tool", "tool_call_id": call_id, "content": content})
@@ -388,6 +420,9 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
     instruction = _attr(root, "input.value")
     start, end = _trial_times(result)
     _fill_model_call_messages(trial_dir, spans)
+    for s in spans:
+        if _attr(s, "openinference.span.kind") == "TOOL" and _attr(s, "output.value"):
+            _set(s, "output.value", clean_tool_output(_attr(s, "output.value")))
     model_calls_have_usage = any(_has_usage(s) for s in spans if _attr(s, "openinference.span.kind") in LLM_KINDS)
     for s in spans:
         if _attr(s, "openinference.span.kind") not in LLM_KINDS:
