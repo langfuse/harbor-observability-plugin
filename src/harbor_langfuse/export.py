@@ -7,8 +7,12 @@ nothing else has to be created: the trial's trace *is* the item's result.
     dataset       the trial's Harbor dataset (result.json "source"), or harbor/<job name>
     dataset item  one per task, id derived from dataset and task name (stable across jobs)
     experiment    one run per job, agent, model and dataset
-    trace         the agent trajectory (harbor-atif2otel's conversion), root = AGENT span
-    scores        each numeric verifier reward on the trace's root observation
+    trace         the agent trajectory (harbor-atif2otel's conversion), root = AGENT span; a model call
+                  that requested tools gets them as its output
+    scores        each numeric verifier reward on the trace's root observation, with the verifier's
+                  test results as its comment
+    usage, cost   per model call from the trajectory; the trial's totals on the root observation when
+                  the trajectory records none (Goose, OpenHands SDK)
 """
 
 from __future__ import annotations
@@ -32,6 +36,8 @@ NAMESPACE = uuid.UUID("9f3c7a52-6a7e-4f0e-9a43-5e2f7b6d0c11")
 EXPERIMENT_ENVIRONMENT = "sdk-experiment"  # the environment of Langfuse SDK experiment traces
 USAGE_PREFIXES = ("llm.token_count.", "llm.cost.", "gen_ai.usage.")
 LLM_KINDS = {"LLM"}
+TOOL_ARGUMENTS_LIMIT = 4000  # characters of one tool call's arguments in a model call's output
+COMMENT_LIMIT = 3000  # characters of verifier output on a score
 MIN_TIME = 946_684_800 * 10**9  # 2000-01-01: an earlier span time means the trajectory had no timestamp
 
 logger = logging.getLogger("harbor_langfuse")
@@ -162,6 +168,60 @@ def trial_spans(trial_dir: Path, result: dict) -> ResourceSpans:
     return _fallback_spans(result, trial_dir.name)
 
 
+def _message_text(message) -> str:
+    if message is None:
+        return ""
+    if isinstance(message, str):
+        return message
+    try:
+        from harbor_atif2otel.convert import _stringify_message
+
+        return _stringify_message(message)
+    except Exception:  # noqa: BLE001 - a newer converter without the helper
+        return json.dumps(message, default=str)
+
+
+def model_call_outputs(trajectory: dict, trace_seed: str) -> dict[bytes, str]:
+    """The output of each model call that requested tools, by the converter's span id for it.
+
+    The converter only puts a step's message text on its model call span, so a call that only
+    requested tools shows no output; the tool calls are separate TOOL spans. This gives such a
+    span an assistant message with its tool calls, in the chat format Langfuse renders."""
+    from harbor_atif2otel.ids import sha256_span_id, sha256_trace_id, trajectory_span_seed
+
+    base = trajectory_span_seed(trajectory, sha256_trace_id(trace_seed).hex())
+    steps = trajectory.get("steps") or []
+    active = [s for s in steps if not s.get("is_copied_context")] or steps  # the converter's step indices
+    outputs = {}
+    for index, step in enumerate(active):
+        calls = step.get("tool_calls") or []
+        if step.get("source") != "agent" or step.get("llm_call_count") == 0 or not calls:
+            continue
+        tool_calls = []
+        for call in calls:
+            arguments = call.get("arguments")
+            arguments = arguments if isinstance(arguments, str) else json.dumps(arguments, default=str)
+            tool_calls.append({"id": call.get("tool_call_id"), "type": "function",
+                               "function": {"name": call.get("function_name"),
+                                            "arguments": arguments[:TOOL_ARGUMENTS_LIMIT]}})
+        message = {"role": "assistant", "content": _message_text(step.get("message")) or None,
+                   "tool_calls": tool_calls}
+        outputs[sha256_span_id(f"{base}:llm:{index}")] = json.dumps(message)
+    return outputs
+
+
+def _fill_model_call_outputs(trial_dir: Path, spans: list[Span]) -> None:
+    try:
+        trajectory = json.loads((trial_dir / "agent" / "trajectory.json").read_text())
+        outputs = model_call_outputs(trajectory, trial_dir.name)
+    except Exception:  # noqa: BLE001 - no or unreadable trajectory, or a converter with other ids
+        return
+    for span in spans:
+        if span.span_id in outputs and _attr(span, "openinference.span.kind") in LLM_KINDS:
+            _set(span, "output.value", outputs[span.span_id])
+            _set(span, "output.mime_type", "application/json")
+
+
 # ---------------------------------------------------------------- one trial
 
 def task_instruction(trial_dir: Path) -> str | None:
@@ -174,6 +234,59 @@ def task_instruction(trial_dir: Path) -> str | None:
         return path.read_text().strip() or None
     except Exception:  # noqa: BLE001 - fall back to the trajectory's first user message
         return None
+
+
+def _has_usage(span: Span) -> bool:
+    return any(a.key.startswith(USAGE_PREFIXES) for a in span.attributes)
+
+
+def trial_usage(result: dict) -> dict:
+    """The trial's token and cost totals from Harbor's agent result, as the converter's attributes."""
+    agent = result.get("agent_result") or {}
+    values = {"llm.token_count.prompt": agent.get("n_input_tokens"),
+              "llm.token_count.completion": agent.get("n_output_tokens"),
+              "llm.token_count.prompt_details.cache_read": agent.get("n_cache_tokens"),
+              "llm.cost.total": agent.get("cost_usd")}
+    out = {k: v for k, v in values.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    if "llm.token_count.prompt" in out or "llm.token_count.completion" in out:
+        out["llm.token_count.total"] = out.get("llm.token_count.prompt", 0) + out.get("llm.token_count.completion", 0)
+    return out
+
+
+def _test_name(name: str) -> str:
+    return name.rsplit("::", 1)[-1]
+
+
+def _failure_reason(test: dict) -> str:
+    """The assertion message from a failed test's trace (pytest's E lines), else the report's message."""
+    lines = [line.strip()[1:].strip() for line in str(test.get("trace") or "").splitlines() if line.strip().startswith("E ")]
+    reason = next((line for line in lines if line), "") or str(test.get("message") or "")  # the assertion line
+    return reason[:300]
+
+
+def verifier_comment(trial_dir: Path) -> str | None:
+    """What the verifier's tests found: a summary of its CTRF report, else the end of its output."""
+    verifier = trial_dir / "verifier"
+    try:
+        report = json.loads((verifier / "ctrf.json").read_text())["results"]
+        summary, tests = report.get("summary") or {}, report.get("tests") or []
+        total = summary.get("tests", len(tests))
+        passed = summary.get("passed", sum(1 for t in tests if t.get("status") == "passed"))
+        lines = [f"{passed}/{total} tests passed."]
+        failed = [t for t in tests if t.get("status") not in ("passed", "skipped")]
+        if failed:
+            lines.append("Failed:")
+            lines += [f"- {_test_name(str(t.get('name')))}: {_failure_reason(t)}".rstrip(": ") for t in failed]
+        return "\n".join(lines)[:COMMENT_LIMIT]
+    except Exception:  # noqa: BLE001 - no or unreadable report: the end of the test output
+        pass
+    try:
+        output = (verifier / "test-stdout.txt").read_text(errors="replace").strip()
+    except OSError:
+        return None
+    if not output:
+        return None
+    return output if len(output) <= COMMENT_LIMIT else "..." + output[-(COMMENT_LIMIT - 3):]
 
 
 def numeric_rewards(result: dict) -> dict[str, float]:
@@ -235,6 +348,8 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
     root = next((s for s in spans if not s.parent_span_id), spans[0])
     instruction = _attr(root, "input.value")
     start, end = _trial_times(result)
+    _fill_model_call_outputs(trial_dir, spans)
+    model_calls_have_usage = any(_has_usage(s) for s in spans if _attr(s, "openinference.span.kind") in LLM_KINDS)
     for s in spans:
         if _attr(s, "openinference.span.kind") not in LLM_KINDS:
             _drop_usage(s)
@@ -243,6 +358,9 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
         if s.end_time_unix_nano < MIN_TIME:
             s.end_time_unix_nano += start
         s.end_time_unix_nano = max(s.end_time_unix_nano, s.start_time_unix_nano)
+    if not model_calls_have_usage:  # Goose and the OpenHands SDK record no usage per model call
+        for k, v in trial_usage(result).items():
+            _set(root, k, v)
     if exc:
         root.status.CopyFrom(Status(code=Status.STATUS_CODE_ERROR, message=_error_message(exc, 1000)))
 
@@ -279,9 +397,13 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
     client.send_spans(rs)
 
     score = {"traceId": ex.trace_id, "observationId": ex.root_observation_id, "environment": EXPERIMENT_ENVIRONMENT}
+    comment = verifier_comment(trial_dir) if ex.rewards else None
     for name, value in ex.rewards.items():
-        client.score({**score, "id": str(uuid.uuid5(NAMESPACE, f"{ex.trial}\n{name}")), "name": name, "value": value,
-                      "metadata": {"harbor_trial": ex.trial, "harbor_task": ex.task}})
+        body = {**score, "id": str(uuid.uuid5(NAMESPACE, f"{ex.trial}\n{name}")), "name": name, "value": value,
+                "metadata": {"harbor_trial": ex.trial, "harbor_task": ex.task}}
+        if comment:
+            body["comment"] = comment
+        client.score(body)
     if exc:
         client.score({**score, "id": str(uuid.uuid5(NAMESPACE, f"{ex.trial}\ntrial_error")), "name": "trial_error",
                       "value": 1, "dataType": "BOOLEAN", "comment": _error_message(exc, 500)})
