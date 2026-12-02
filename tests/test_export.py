@@ -493,3 +493,44 @@ def test_no_skills_no_skill_attributes(tmp_path, server):
     url, calls = server
     export_trial(LangfuseClient(url, "pk", "sk"), trial(tmp_path), job_name="j")
     assert not [k for s in spans_sent(calls) for k in attrs(s) if "skill" in k]
+
+
+def test_environment_and_metadata_options(tmp_path, server):
+    url, calls = server
+    plugin = plugin_for(url, tmp_path, environment="agent-testing", metadata='{"harbor_suite": "lite", "access": "mcp"}')
+    asyncio.run(plugin._on_trial_ended(Event(trial(tmp_path))))
+    spans = [attrs(s) for s in spans_sent(calls)]
+    root = next(a for a in spans if a.get("openinference.span.kind") == "AGENT")
+    assert {a["langfuse.environment"] for a in spans} == {"agent-testing"}
+    assert root["langfuse.trace.metadata.harbor_suite"] == "lite"
+    assert root["langfuse.experiment.metadata.access"] == "mcp"
+    score = next(s for s in posts(calls, "/api/public/scores") if s["name"] == "reward")
+    assert score["environment"] == "agent-testing" and score["metadata"]["harbor_suite"] == "lite"
+
+
+def test_metadata_option_forms():
+    from harbor_langfuse.export import parse_metadata
+
+    assert parse_metadata("a:1, b:x") == {"a": "1", "b": "x"}
+    assert parse_metadata({"a": 1, "b": None}) == {"a": "1"}
+    assert parse_metadata('{"a": "1"}') == {"a": "1"}
+    assert parse_metadata(None) == {}
+
+
+def test_subclass_sets_the_score_comment_and_adds_scores(tmp_path, server):
+    class Mine(LangfusePlugin):
+        def score_comment(self, trial_dir):
+            return "judge: looks right"
+
+        def extra_scores(self, trial_dir):
+            return [{"name": "verdict", "value": "pass", "dataType": "CATEGORICAL"}]
+
+    url, calls = server
+    plugin = Mine(base_url=url, public_key="pk", secret_key="sk")
+    plugin._job_dir, plugin._job_name, plugin._job_id = tmp_path, "my-job", "job-1"
+    asyncio.run(plugin._on_trial_ended(Event(trial(tmp_path))))
+    scores = {s["name"]: s for s in posts(calls, "/api/public/scores")}
+    assert scores["reward"]["comment"] == "judge: looks right"
+    verdict = scores["verdict"]
+    assert (verdict["value"], verdict["dataType"]) == ("pass", "CATEGORICAL")
+    assert verdict["traceId"] == scores["reward"]["traceId"] and verdict["observationId"] == scores["reward"]["observationId"]

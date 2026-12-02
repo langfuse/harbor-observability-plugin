@@ -1,7 +1,11 @@
 """Harbor job plugin: harbor run ... --plugin langfuse
 
-Options (--pk key=value): dataset, run_name, tags (comma-separated), base_url.
+Options (--pk key=value): dataset, run_name, tags (comma-separated), environment,
+metadata (a JSON object or "key:value,key:value"), base_url.
 Credentials: LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_BASE_URL.
+
+Subclass to adapt it to your verifiers: override ``score_comment`` (the comment on
+the reward scores) and ``extra_scores`` (more scores per trial).
 """
 
 from __future__ import annotations
@@ -14,15 +18,18 @@ from pathlib import Path
 from harbor.models.job.plugin import BaseJobPlugin
 
 from .client import LangfuseClient
-from .export import TrialExport, export_trial, run_scores, summarize_trial, trial_dirs
+from .export import TrialExport, export_trial, parse_metadata, run_scores, summarize_trial, trial_dirs, verifier_comment
 
 logger = logging.getLogger("harbor_langfuse")
 
 
 class LangfusePlugin(BaseJobPlugin):
     def __init__(self, *, dataset: str | None = None, run_name: str | None = None, tags: str | list | None = None,
-                 base_url: str | None = None, public_key: str | None = None, secret_key: str | None = None, **kwargs):
+                 base_url: str | None = None, public_key: str | None = None, secret_key: str | None = None,
+                 environment: str | None = None, metadata: str | dict | None = None, **kwargs):
         super().__init__(**kwargs)
+        self._environment = str(environment) if environment else None
+        self._metadata = parse_metadata(metadata)
         # Harbor parses --pk values as JSON, so "run_name=2026" or "tags=1" arrive as numbers
         self._dataset = str(dataset) if dataset is not None else None
         self._run_name = str(run_name) if run_name is not None else None
@@ -56,14 +63,27 @@ class LangfusePlugin(BaseJobPlugin):
     async def _on_trial_ended(self, event) -> None:
         trial_dir = self._job_dir / event.config.trial_name
         try:
-            export = await asyncio.to_thread(
-                export_trial, self._client, trial_dir, job_name=self._job_name, job_id=self._job_id,
-                dataset=self._dataset, run_name=self._run_name, tags=self._tags, ensure_dataset=self._ensure_dataset)
+            export = await asyncio.to_thread(self._export, trial_dir)
             with self._lock:
                 self._exports.append(export)
         except Exception as exc:  # noqa: BLE001 - Harbor awaits this hook in the trial: never fail it over Langfuse
             self._failures += 1
             logger.warning("harbor-langfuse: could not export %s: %r", trial_dir.name, exc)
+
+    def score_comment(self, trial_dir: Path) -> str | None:
+        """The comment on a trial's reward scores. Default: the verifier's test results."""
+        return verifier_comment(trial_dir)
+
+    def extra_scores(self, trial_dir: Path) -> list[dict]:
+        """More scores for a trial, as score bodies with at least name and value. Default: none."""
+        return []
+
+    def _export(self, trial_dir: Path) -> TrialExport:
+        return export_trial(self._client, trial_dir, job_name=self._job_name, job_id=self._job_id,
+                            dataset=self._dataset, run_name=self._run_name, tags=self._tags,
+                            ensure_dataset=self._ensure_dataset, environment=self._environment,
+                            metadata=self._metadata, comment=self.score_comment(trial_dir),
+                            extra_scores=self.extra_scores(trial_dir))
 
     def _run_trials(self) -> list[TrialExport]:
         """All trials of the runs this session added to. A resumed job only sends its new trials, but
