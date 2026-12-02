@@ -430,3 +430,15 @@ def test_clean_tool_output_drops_what_claude_code_trajectories_repeat():
     other = "short\n\n[stdout]\nsomething else"
     assert clean_tool_output(other) == other  # a section that repeats nothing is kept
     assert clean_tool_output("plain output") == "plain output"
+
+
+def test_tool_outputs_are_cleaned_before_they_are_cut(tmp_path, server):
+    # The converter cuts a result at 2,048 bytes; a repeated [stdout] used to take half of that.
+    long_output = "\n".join(f"line {i}" for i in range(400))
+    traj = json.loads(json.dumps(TRAJECTORY))
+    traj["steps"][1]["observation"]["results"][0]["content"] = (
+        f'{long_output}\n\n[stdout]\n{long_output}\n[metadata] {{"noOutputExpected": false}}')
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), trial(tmp_path, trajectory=traj), job_name="j")
+    tool = next(attrs(s) for s in spans_sent(calls) if attrs(s).get("openinference.span.kind") == "TOOL")
+    assert tool["output.value"] == long_output

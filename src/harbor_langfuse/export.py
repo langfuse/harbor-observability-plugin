@@ -39,6 +39,7 @@ USAGE_PREFIXES = ("llm.token_count.", "llm.cost.", "gen_ai.usage.")
 LLM_KINDS = {"LLM"}
 TOOL_ARGUMENTS_LIMIT = 4000  # characters of one tool call's arguments in a model call's input and output
 TOOL_RESULT_LIMIT = 2000  # characters of one tool result in a model call's input
+TOOL_OUTPUT_LIMIT = 10000  # characters of a tool observation's output (the converter keeps 2,048 bytes)
 USER_MESSAGE_LIMIT = 20000  # characters of one user or system message in a model call's input
 COMMENT_LIMIT = 3000  # characters of verifier output on a score
 MIN_TIME = 946_684_800 * 10**9  # 2000-01-01: an earlier span time means the trajectory had no timestamp
@@ -207,7 +208,8 @@ def clean_tool_output(text: str) -> str:
         name = mark.group(1) or mark.group(2)
         end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
         body = text[mark.end():end].strip("\n")
-        if name in ("stdout", "stderr") and body.strip() in head:
+        repeated = body.removesuffix("...[truncated]").strip()  # a repeat the converter cut off
+        if name in ("stdout", "stderr") and repeated in head:
             continue
         if _NO_INFORMATION.get(name) == body.strip():
             continue
@@ -243,6 +245,34 @@ def _result_messages(step: dict, call_ids: set) -> list[dict]:
         elif content:
             out.append({"role": "user", "content": content})
     return out
+
+
+def _truncate(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 14] + "...[truncated]"
+
+
+def tool_outputs(trajectory: dict, trace_seed: str) -> dict[bytes, str]:
+    """Each tool call's result, cleaned of repeats and then cut, by the converter's span id for it.
+
+    The converter cuts a result at 2,048 bytes before anything can be cleaned, so a repeated
+    [stdout] section takes up half of what is kept."""
+    from harbor_atif2otel.ids import sha256_span_id, sha256_trace_id, trajectory_span_seed
+
+    base = trajectory_span_seed(trajectory, sha256_trace_id(trace_seed).hex())
+    steps = trajectory.get("steps") or []
+    active = [s for s in steps if not s.get("is_copied_context")] or steps
+    results = {r.get("source_call_id"): r for s in active for r in (s.get("observation") or {}).get("results") or []
+               if r.get("source_call_id")}
+    outputs = {}
+    for index, step in enumerate(active):
+        if step.get("source") != "agent":
+            continue
+        for position, call in enumerate(step.get("tool_calls") or []):
+            result = results.get(call.get("tool_call_id"))
+            if result and result.get("content"):
+                text = clean_tool_output(_message_text(result.get("content")))
+                outputs[sha256_span_id(f"{base}:tool:{index}:{position}")] = _truncate(text, TOOL_OUTPUT_LIMIT)
+    return outputs
 
 
 def model_call_messages(trajectory: dict, trace_seed: str) -> dict[bytes, tuple[list[dict], dict]]:
@@ -282,9 +312,12 @@ def _fill_model_call_messages(trial_dir: Path, spans: list[Span]) -> None:
     try:
         trajectory = json.loads((trial_dir / "agent" / "trajectory.json").read_text())
         messages = model_call_messages(trajectory, trial_dir.name)
+        outputs = tool_outputs(trajectory, trial_dir.name)
     except Exception:  # noqa: BLE001 - no or unreadable trajectory, or a converter with other ids
         return
     for span in spans:
+        if span.span_id in outputs and _attr(span, "openinference.span.kind") == "TOOL":
+            _set(span, "output.value", outputs[span.span_id])
         if span.span_id in messages and _attr(span, "openinference.span.kind") in LLM_KINDS:
             history, response = messages[span.span_id]
             _set(span, "input.value", json.dumps(history))
