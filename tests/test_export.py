@@ -401,4 +401,44 @@ def test_model_calls_that_request_tools_get_them_as_output(tmp_path, server):
     assert first["role"] == "assistant" and first["content"] is None
     assert first["tool_calls"] == [{"id": "c1", "type": "function",
                                     "function": {"name": "bash_command", "arguments": '{"keystrokes": "echo hi > hello.txt\\n"}'}}]
-    assert llm[1]["output.value"] == "Done."  # a step without tool calls keeps its text
+    assert json.loads(llm[1]["output.value"]) == {"role": "assistant", "content": "Done."}
+
+
+def test_each_model_call_input_is_the_conversation_so_far(tmp_path, server):
+    # Langfuse's session transcript links model calls whose input repeats the earlier turns.
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), trial(tmp_path), job_name="j")
+    llm = [attrs(s) for s in spans_sent(calls) if attrs(s).get("openinference.span.kind") == "LLM"]
+    first, second = (json.loads(a["input.value"]) for a in llm)
+    assert first == [{"role": "user", "content": "Create hello.txt"}]
+    assert second == [*first, json.loads(llm[0]["output.value"]),
+                      {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+
+
+def test_clean_tool_output_drops_what_claude_code_trajectories_repeat():
+    from harbor_langfuse.export import clean_tool_output
+
+    out = "Updated 1 path\n* f4d0255 Merge"
+    assert clean_tool_output(f'{out}\n\n[stdout]\n{out}\n[metadata] {{"noOutputExpected": false}}') == out
+    both = "(92.5, 7)\nShell cwd was reset to /app"
+    assert clean_tool_output(f"{both}\n\n[stdout]\n(92.5, 7)\n[stderr]\n\nShell cwd was reset to /app\n"
+                             '[metadata] {"noOutputExpected": false}') == both
+    failed = "Exit code 1\nCONFLICT\n\n[error] tool reported failure"
+    assert clean_tool_output(failed) == failed  # an error is kept
+    written = 'File created\n\n[metadata] {"type": "create", "filePath": "/app/hello.txt"}'
+    assert clean_tool_output(written) == written  # metadata with information is kept
+    other = "short\n\n[stdout]\nsomething else"
+    assert clean_tool_output(other) == other  # a section that repeats nothing is kept
+    assert clean_tool_output("plain output") == "plain output"
+
+
+def test_tool_outputs_are_cleaned_before_they_are_cut(tmp_path, server):
+    # The converter cuts a result at 2,048 bytes; a repeated [stdout] used to take half of that.
+    long_output = "\n".join(f"line {i}" for i in range(400))
+    traj = json.loads(json.dumps(TRAJECTORY))
+    traj["steps"][1]["observation"]["results"][0]["content"] = (
+        f'{long_output}\n\n[stdout]\n{long_output}\n[metadata] {{"noOutputExpected": false}}')
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), trial(tmp_path, trajectory=traj), job_name="j")
+    tool = next(attrs(s) for s in spans_sent(calls) if attrs(s).get("openinference.span.kind") == "TOOL")
+    assert tool["output.value"] == long_output

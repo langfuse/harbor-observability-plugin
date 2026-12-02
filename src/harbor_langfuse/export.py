@@ -7,8 +7,8 @@ nothing else has to be created: the trial's trace *is* the item's result.
     dataset       the trial's Harbor dataset (result.json "source"), or harbor/<job name>
     dataset item  one per task, id derived from dataset and task name (stable across jobs)
     experiment    one run per job, agent, model and dataset
-    trace         the agent trajectory (harbor-atif2otel's conversion), root = AGENT span; a model call
-                  that requested tools gets them as its output
+    trace         the agent trajectory (harbor-atif2otel's conversion), root = AGENT span; each model call's
+                  input is the conversation so far and its output the response with its tool calls
     scores        each numeric verifier reward on the trace's root observation, with the verifier's
                   test results as its comment
     usage, cost   per model call from the trajectory; the trial's totals on the root observation when
@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -36,7 +37,10 @@ NAMESPACE = uuid.UUID("9f3c7a52-6a7e-4f0e-9a43-5e2f7b6d0c11")
 EXPERIMENT_ENVIRONMENT = "sdk-experiment"  # the environment of Langfuse SDK experiment traces
 USAGE_PREFIXES = ("llm.token_count.", "llm.cost.", "gen_ai.usage.")
 LLM_KINDS = {"LLM"}
-TOOL_ARGUMENTS_LIMIT = 4000  # characters of one tool call's arguments in a model call's output
+TOOL_ARGUMENTS_LIMIT = 4000  # characters of one tool call's arguments in a model call's input and output
+TOOL_RESULT_LIMIT = 2000  # characters of one tool result in a model call's input
+TOOL_OUTPUT_LIMIT = 10000  # characters of a tool observation's output (the converter keeps 2,048 bytes)
+USER_MESSAGE_LIMIT = 20000  # characters of one user or system message in a model call's input
 COMMENT_LIMIT = 3000  # characters of verifier output on a score
 MIN_TIME = 946_684_800 * 10**9  # 2000-01-01: an earlier span time means the trajectory had no timestamp
 
@@ -181,44 +185,144 @@ def _message_text(message) -> str:
         return json.dumps(message, default=str)
 
 
-def model_call_outputs(trajectory: dict, trace_seed: str) -> dict[bytes, str]:
-    """The output of each model call that requested tools, by the converter's span id for it.
+_SECTION = re.compile(r"^\[(stdout|stderr)\]\n|^\[(metadata|error)\] ", re.MULTILINE)
+_NO_INFORMATION = {"metadata": '{"noOutputExpected": false}'}
 
-    The converter only puts a step's message text on its model call span, so a call that only
-    requested tools shows no output; the tool calls are separate TOOL spans. This gives such a
-    span an assistant message with its tool calls, in the chat format Langfuse renders."""
+
+def clean_tool_output(text: str) -> str:
+    """Drops what Harbor's Claude Code trajectories repeat after a tool's output.
+
+    Such a result is the output, then "[stdout]" and "[stderr]" sections with the same text,
+    and "[metadata] {...}". A [stdout] or [stderr] section is dropped only when the text above
+    it already contains it, and the metadata only when it says nothing; [error] and other
+    metadata stay."""
+    if not isinstance(text, str):
+        return text
+    first = _SECTION.search(text)
+    if first is None or first.start() == 0:
+        return text
+    head = text[: first.start()].rstrip("\n")
+    marks = list(_SECTION.finditer(text, first.start()))
+    kept = []
+    for i, mark in enumerate(marks):
+        name = mark.group(1) or mark.group(2)
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        body = text[mark.end():end].strip("\n")
+        repeated = body.removesuffix("...[truncated]").strip()  # a repeat the converter cut off
+        if name in ("stdout", "stderr") and repeated in head:
+            continue
+        if _NO_INFORMATION.get(name) == body.strip():
+            continue
+        kept.append(text[mark.start():end].strip("\n"))
+    return "\n\n".join([head, *kept])
+
+
+def _assistant_message(step: dict) -> dict | None:
+    """A step's model response as a chat message: its text and the tools it called."""
+    message = {"role": "assistant", "content": _message_text(step.get("message")) or None}
+    tool_calls = []
+    for call in step.get("tool_calls") or []:
+        arguments = call.get("arguments")
+        arguments = arguments if isinstance(arguments, str) else json.dumps(arguments, default=str)
+        tool_calls.append({"id": call.get("tool_call_id"), "type": "function",
+                           "function": {"name": call.get("function_name"),
+                                        "arguments": arguments[:TOOL_ARGUMENTS_LIMIT]}})
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    elif not message["content"]:
+        return None
+    return message
+
+
+def _result_messages(step: dict, call_ids: set) -> list[dict]:
+    """What the harness sent back after a step: tool results, or feedback such as a parse error."""
+    out = []
+    for result in (step.get("observation") or {}).get("results") or []:
+        content = clean_tool_output(_message_text(result.get("content")))[:TOOL_RESULT_LIMIT]
+        call_id = result.get("source_call_id")
+        if call_id and call_id in call_ids:
+            out.append({"role": "tool", "tool_call_id": call_id, "content": content})
+        elif content:
+            out.append({"role": "user", "content": content})
+    return out
+
+
+def _truncate(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 14] + "...[truncated]"
+
+
+def tool_outputs(trajectory: dict, trace_seed: str) -> dict[bytes, str]:
+    """Each tool call's result, cleaned of repeats and then cut, by the converter's span id for it.
+
+    The converter cuts a result at 2,048 bytes before anything can be cleaned, so a repeated
+    [stdout] section takes up half of what is kept."""
+    from harbor_atif2otel.ids import sha256_span_id, sha256_trace_id, trajectory_span_seed
+
+    base = trajectory_span_seed(trajectory, sha256_trace_id(trace_seed).hex())
+    steps = trajectory.get("steps") or []
+    active = [s for s in steps if not s.get("is_copied_context")] or steps
+    results = {r.get("source_call_id"): r for s in active for r in (s.get("observation") or {}).get("results") or []
+               if r.get("source_call_id")}
+    outputs = {}
+    for index, step in enumerate(active):
+        if step.get("source") != "agent":
+            continue
+        for position, call in enumerate(step.get("tool_calls") or []):
+            result = results.get(call.get("tool_call_id"))
+            if result and result.get("content"):
+                text = clean_tool_output(_message_text(result.get("content")))
+                outputs[sha256_span_id(f"{base}:tool:{index}:{position}")] = _truncate(text, TOOL_OUTPUT_LIMIT)
+    return outputs
+
+
+def model_call_messages(trajectory: dict, trace_seed: str) -> dict[bytes, tuple[list[dict], dict]]:
+    """Input and output of each model call, by the converter's span id for it.
+
+    The converter gives each model call only the user's messages as input, and only the step's
+    text as output. Langfuse links model calls into one conversation (the session transcript)
+    when each call's input repeats the earlier turns, as a real model call's input does. So the
+    input here is the conversation so far: user and system messages, every earlier response
+    with its tool calls, and the tool results; the output is the response with its tool calls."""
     from harbor_atif2otel.ids import sha256_span_id, sha256_trace_id, trajectory_span_seed
 
     base = trajectory_span_seed(trajectory, sha256_trace_id(trace_seed).hex())
     steps = trajectory.get("steps") or []
     active = [s for s in steps if not s.get("is_copied_context")] or steps  # the converter's step indices
-    outputs = {}
+    history: list[dict] = []
+    messages = {}
     for index, step in enumerate(active):
-        calls = step.get("tool_calls") or []
-        if step.get("source") != "agent" or step.get("llm_call_count") == 0 or not calls:
+        source = step.get("source")
+        if source in ("user", "system"):
+            text = _message_text(step.get("message"))
+            if text:
+                history.append({"role": source, "content": text[:USER_MESSAGE_LIMIT]})
             continue
-        tool_calls = []
-        for call in calls:
-            arguments = call.get("arguments")
-            arguments = arguments if isinstance(arguments, str) else json.dumps(arguments, default=str)
-            tool_calls.append({"id": call.get("tool_call_id"), "type": "function",
-                               "function": {"name": call.get("function_name"),
-                                            "arguments": arguments[:TOOL_ARGUMENTS_LIMIT]}})
-        message = {"role": "assistant", "content": _message_text(step.get("message")) or None,
-                   "tool_calls": tool_calls}
-        outputs[sha256_span_id(f"{base}:llm:{index}")] = json.dumps(message)
-    return outputs
+        if source != "agent":
+            continue
+        response = _assistant_message(step)
+        if step.get("llm_call_count") != 0 and response is not None:
+            messages[sha256_span_id(f"{base}:llm:{index}")] = (list(history), response)
+        if response is not None:
+            history.append(response)
+        history.extend(_result_messages(step, {c.get("tool_call_id") for c in step.get("tool_calls") or []}))
+    return messages
 
 
-def _fill_model_call_outputs(trial_dir: Path, spans: list[Span]) -> None:
+def _fill_model_call_messages(trial_dir: Path, spans: list[Span]) -> None:
     try:
         trajectory = json.loads((trial_dir / "agent" / "trajectory.json").read_text())
-        outputs = model_call_outputs(trajectory, trial_dir.name)
+        messages = model_call_messages(trajectory, trial_dir.name)
+        outputs = tool_outputs(trajectory, trial_dir.name)
     except Exception:  # noqa: BLE001 - no or unreadable trajectory, or a converter with other ids
         return
     for span in spans:
-        if span.span_id in outputs and _attr(span, "openinference.span.kind") in LLM_KINDS:
+        if span.span_id in outputs and _attr(span, "openinference.span.kind") == "TOOL":
             _set(span, "output.value", outputs[span.span_id])
+        if span.span_id in messages and _attr(span, "openinference.span.kind") in LLM_KINDS:
+            history, response = messages[span.span_id]
+            _set(span, "input.value", json.dumps(history))
+            _set(span, "input.mime_type", "application/json")
+            _set(span, "output.value", json.dumps(response))
             _set(span, "output.mime_type", "application/json")
 
 
@@ -348,7 +452,10 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
     root = next((s for s in spans if not s.parent_span_id), spans[0])
     instruction = _attr(root, "input.value")
     start, end = _trial_times(result)
-    _fill_model_call_outputs(trial_dir, spans)
+    _fill_model_call_messages(trial_dir, spans)
+    for s in spans:
+        if _attr(s, "openinference.span.kind") == "TOOL" and _attr(s, "output.value"):
+            _set(s, "output.value", clean_tool_output(_attr(s, "output.value")))
     model_calls_have_usage = any(_has_usage(s) for s in spans if _attr(s, "openinference.span.kind") in LLM_KINDS)
     for s in spans:
         if _attr(s, "openinference.span.kind") not in LLM_KINDS:
