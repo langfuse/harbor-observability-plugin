@@ -107,7 +107,7 @@ class LangfusePlugin(BaseJobPlugin):
     async def on_job_end(self, job_result) -> None:
         if self._exports:
             try:
-                await asyncio.to_thread(lambda: run_scores(self._client, self._run_trials()))
+                await asyncio.to_thread(lambda: run_scores(self._client, self._run_trials(), self._environment))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("harbor-langfuse: run scores failed: %r", exc)
         runs = sorted({(e.experiment_name, e.dataset) for e in self._exports})

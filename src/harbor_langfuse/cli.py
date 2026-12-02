@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{ex.trial}: trace {ex.trace_id} -> run '{ex.experiment_name}' {ex.rewards or ex.error or ''}")
     if exports:
         try:
-            run_scores(client, exports)
+            run_scores(client, exports, args.environment)
         except LangfuseError as exc:
             failures += 1
             print(f"harbor-langfuse: run scores failed: {exc}", file=sys.stderr)

@@ -506,6 +506,9 @@ def test_environment_and_metadata_options(tmp_path, server):
     assert root["langfuse.experiment.metadata.access"] == "mcp"
     score = next(s for s in posts(calls, "/api/public/scores") if s["name"] == "reward")
     assert score["environment"] == "agent-testing" and score["metadata"]["harbor_suite"] == "lite"
+    asyncio.run(plugin.on_job_end(None))
+    run = next(s for s in posts(calls, "/api/public/scores") if s["name"] == "mean_reward")
+    assert run["environment"] == "agent-testing"  # run-level scores in the same environment as the traces
 
 
 def test_metadata_option_forms():

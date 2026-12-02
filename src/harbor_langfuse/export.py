@@ -637,7 +637,7 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
     return ex
 
 
-def run_scores(client: LangfuseClient, exports: list[TrialExport]) -> list[dict]:
+def run_scores(client: LangfuseClient, exports: list[TrialExport], environment: str | None = None) -> list[dict]:
     """Run-level scores per experiment: the mean of each reward over the run's trials, and the error rate."""
     out = []
     for run_id in sorted({e.experiment_id for e in exports}):
@@ -648,6 +648,7 @@ def run_scores(client: LangfuseClient, exports: list[TrialExport]) -> list[dict]
         scores["error_rate"] = sum(1 for e in mine if e.error) / len(mine)
         for name, value in scores.items():
             body = {"id": str(uuid.uuid5(NAMESPACE, f"{run_id}\n{name}")), "datasetRunId": run_id, "name": name,
+                    "environment": environment or EXPERIMENT_ENVIRONMENT,
                     "value": value, "metadata": {"trials": len(mine)}}
             client.score(body)
             out.append(body)
