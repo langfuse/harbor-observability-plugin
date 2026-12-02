@@ -388,3 +388,17 @@ def test_reward_score_comment_falls_back_to_the_end_of_the_test_output(tmp_path,
     export_trial(LangfuseClient(url, "pk", "sk"), d, job_name="j")
     comment = next(s for s in posts(calls, "/api/public/scores") if s["name"] == "reward")["comment"]
     assert comment.startswith("...") and comment.endswith("all checks passed") and len(comment) <= 3000
+
+
+def test_model_calls_that_request_tools_get_them_as_output(tmp_path, server):
+    # Claude Code's intermediate steps have no message, only tool calls; the converter leaves their output empty.
+    traj = json.loads(json.dumps(TRAJECTORY))
+    traj["steps"][1]["message"] = ""
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), trial(tmp_path, trajectory=traj), job_name="j")
+    llm = [attrs(s) for s in spans_sent(calls) if attrs(s).get("openinference.span.kind") == "LLM"]
+    first = json.loads(llm[0]["output.value"])
+    assert first["role"] == "assistant" and first["content"] is None
+    assert first["tool_calls"] == [{"id": "c1", "type": "function",
+                                    "function": {"name": "bash_command", "arguments": '{"keystrokes": "echo hi > hello.txt\\n"}'}}]
+    assert llm[1]["output.value"] == "Done."  # a step without tool calls keeps its text

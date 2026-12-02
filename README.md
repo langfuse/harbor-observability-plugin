@@ -74,6 +74,7 @@ Trials without a trajectory (for example Aider, or a trial that failed before th
 
 - Traces use the `sdk-experiment` environment, like experiments run with the Langfuse SDK.
 - Agent spans repeat the token usage and cost of their model calls. The plugin removes usage from all non-model spans so Langfuse doesn't count it twice.
+- A model call that requested tools shows them as its output, as an assistant message with `tool_calls`. The converter only records a step's text there, so a call that only ran tools would otherwise have no output.
 - When no model call in a trajectory has token usage, the trial's totals from Harbor go on the root observation instead ("per trial" above).
 - The comment on each reward score summarizes the verifier's test report (`verifier/ctrf.json`): how many tests passed and why each failed one failed. Without a report, it is the end of the test output.
 - IDs are deterministic: re-sending a job updates the same traces, dataset items and scores.
