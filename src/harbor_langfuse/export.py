@@ -393,6 +393,77 @@ def verifier_comment(trial_dir: Path) -> str | None:
     return output if len(output) <= COMMENT_LIMIT else "..." + output[-(COMMENT_LIMIT - 3):]
 
 
+LOCKFILE = "langfuse-skills.lock"  # written by `langfuse skills install`
+
+
+def _skill_name(folder: Path) -> str:
+    """The name in SKILL.md's frontmatter, else the folder name."""
+    try:
+        text = (folder / "SKILL.md").read_text(errors="replace")
+        if text.startswith("---"):
+            for line in text.split("---", 2)[1].splitlines():
+                key, _, value = line.partition(":")
+                if key.strip() == "name" and value.strip():
+                    return value.strip().strip("\"'")
+    except OSError:
+        pass
+    return folder.name
+
+
+def _locked_versions(folder: Path, cwd: Path) -> dict[str, object]:
+    """Skill versions from the lockfile next to a skill folder or in the working directory."""
+    for lockfile in (folder.parent / LOCKFILE, cwd / LOCKFILE):
+        try:
+            entries = json.loads(lockfile.read_text()).get("skills") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        versions = {}
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("version") is not None:
+                for key in (entry.get("path"), entry.get("name")):
+                    if key:
+                        versions[str(key).rstrip("/").split("/")[-1]] = entry["version"]
+        return versions
+    return {}
+
+
+def trial_skills(trial_dir: Path, result: dict) -> list[dict]:
+    """The skills passed to the agent (`harbor run --skill`), with their Langfuse versions.
+
+    Each entry is a skill folder, or a folder of skill folders. The version comes from the
+    langfuse-skills.lock that `langfuse skills install` writes, like the Langfuse SDKs' skill
+    discovery; a skill without a lockfile entry has no version."""
+    specs = ((result.get("config") or {}).get("agent") or {}).get("skills") or []
+    if isinstance(specs, str):
+        specs = [specs]
+    job_cwd = trial_dir.resolve().parent.parent.parent  # <cwd>/jobs/<job>/<trial>
+    skills, seen = [], set()
+    for spec in specs:
+        spec = str(spec.get("path") or spec.get("name") or "") if isinstance(spec, dict) else str(spec)
+        if not spec:
+            continue
+        path = Path(spec).expanduser()
+        candidates = [path] if path.is_absolute() else [Path.cwd() / path, job_cwd / path]
+        root = next((c for c in candidates if c.is_dir()), None)
+        if root is None:  # not a local folder: keep the name
+            name = spec.rstrip("/").split("/")[-1]
+            if name and name not in seen:
+                seen.add(name)
+                skills.append({"name": name})
+            continue
+        cwd = job_cwd if root is candidates[-1] and not path.is_absolute() else Path.cwd()
+        folders = [root] if (root / "SKILL.md").exists() else sorted(
+            d for d in root.iterdir() if d.is_dir() and (d / "SKILL.md").exists())
+        for folder in folders:
+            name = _skill_name(folder)
+            if name in seen:
+                continue
+            seen.add(name)
+            version = _locked_versions(folder, cwd).get(folder.name)
+            skills.append({"name": name, **({"version": version} if version is not None else {})})
+    return skills
+
+
 def numeric_rewards(result: dict) -> dict[str, float]:
     rewards = ((result.get("verifier_result") or {}).get("rewards")) or {}
     return {k: float(v) for k, v in rewards.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
@@ -447,6 +518,7 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
     ex = _summarize(result, trial_dir, job_name, job_id, dataset, run_name)
     exc = result.get("exception_info") or {}
 
+    skills = trial_skills(trial_dir, result)
     rs = trial_spans(trial_dir, result)
     spans = [s for ss in rs.scope_spans for s in ss.spans]
     root = next((s for s in spans if not s.parent_span_id), spans[0])
@@ -476,11 +548,17 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
                  {"harbor_task": ex.task, "harbor_dataset": result.get("source"),
                   "task_checksum": result.get("task_checksum")})
 
-    meta = {"harbor_job": job_name, "harbor_trial": ex.trial, "harbor_task": ex.task, "agent": ex.agent,
+    meta = {"skills": [k["name"] + (f"@{k['version']}" if "version" in k else "") for k in skills] or None,
+            "harbor_job": job_name, "harbor_trial": ex.trial, "harbor_task": ex.task, "agent": ex.agent,
             "model": ex.model, "agent_version": (result.get("agent_info") or {}).get("version"),
             **{f"reward_{k}": v for k, v in ex.rewards.items()}}
     if exc:
         meta["exception"] = exc.get("exception_type")
+    if skills:  # links the trace to the skill versions; Langfuse also detects when the agent loaded one
+        manifest = json.dumps(skills)
+        for s in spans:
+            if _attr(s, "openinference.span.kind") in (*LLM_KINDS, "TOOL"):
+                _set(s, "langfuse.observation.skills_available", manifest)
     _set(root, "langfuse.trace.name", ex.task)
     for k, v in meta.items():
         if v is not None:
@@ -498,6 +576,9 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
         "langfuse.experiment.metadata.agent": ex.agent,
         "langfuse.experiment.metadata.model": ex.model,
     }
+    if skills:
+        experiment_attrs["langfuse.experiment.metadata.skills"] = ", ".join(
+            f"{k['name']}@{k['version']}" if "version" in k else k["name"] for k in skills)
     for s in spans:  # like the SDK: every observation of the item carries the experiment attributes
         for k, v in experiment_attrs.items():
             _set(s, k, v)

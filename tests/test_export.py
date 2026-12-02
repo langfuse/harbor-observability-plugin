@@ -442,3 +442,54 @@ def test_tool_outputs_are_cleaned_before_they_are_cut(tmp_path, server):
     export_trial(LangfuseClient(url, "pk", "sk"), trial(tmp_path, trajectory=traj), job_name="j")
     tool = next(attrs(s) for s in spans_sent(calls) if attrs(s).get("openinference.span.kind") == "TOOL")
     assert tool["output.value"] == long_output
+
+
+def with_skills(d: Path, skills: list) -> Path:
+    result = json.loads((d / "result.json").read_text())
+    result["config"]["agent"]["skills"] = skills
+    (d / "result.json").write_text(json.dumps(result))
+    return d
+
+
+def install_skill(root: Path, name: str, version=None) -> Path:
+    folder = root / ".agents" / "skills" / name
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: test\n---\n# {name}\n")
+    if version is not None:
+        lock = root / ".agents" / "skills" / "langfuse-skills.lock"
+        entries = json.loads(lock.read_text())["skills"] if lock.exists() else []
+        entries.append({"path": name, "name": name, "selector": {"label": "staging"}, "version": version})
+        lock.write_text(json.dumps({"lockVersion": 1, "skills": entries}))
+    return folder
+
+
+def test_skills_passed_to_harbor_are_linked_with_their_versions(tmp_path, server):
+    install_skill(tmp_path, "git-recovery", version=3)
+    install_skill(tmp_path, "local-only")  # no lockfile entry: no version
+    d = with_skills(trial(tmp_path / "jobs" / "j"), [".agents/skills/git-recovery", ".agents/skills/local-only"])
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), d, job_name="j")
+    spans = [attrs(s) for s in spans_sent(calls)]
+    expected = [{"name": "git-recovery", "version": 3}, {"name": "local-only"}]
+    for a in spans:
+        if a.get("openinference.span.kind") in ("LLM", "TOOL"):
+            assert json.loads(a["langfuse.observation.skills_available"]) == expected
+    root = next(a for a in spans if a.get("openinference.span.kind") == "AGENT")
+    assert root["langfuse.experiment.metadata.skills"] == "git-recovery@3, local-only"
+    assert root["langfuse.trace.metadata.skills"] == ["git-recovery@3", "local-only"]
+
+
+def test_a_folder_of_skills_and_a_missing_folder(tmp_path):
+    from harbor_langfuse.export import trial_skills
+
+    install_skill(tmp_path, "a", version=1)
+    install_skill(tmp_path, "b", version=2)
+    d = trial(tmp_path / "jobs" / "j")
+    result = {"config": {"agent": {"skills": [".agents/skills", "gone/skill-c"]}}}
+    assert trial_skills(d, result) == [{"name": "a", "version": 1}, {"name": "b", "version": 2}, {"name": "skill-c"}]
+
+
+def test_no_skills_no_skill_attributes(tmp_path, server):
+    url, calls = server
+    export_trial(LangfuseClient(url, "pk", "sk"), trial(tmp_path), job_name="j")
+    assert not [k for s in spans_sent(calls) for k in attrs(s) if "skill" in k]
