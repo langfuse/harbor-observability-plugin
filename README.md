@@ -47,6 +47,8 @@ Options, passed with `--pk key=value`:
 | `dataset`  | the Harbor dataset of each trial          |
 | `run_name` | `<job name> (<agent>, <model>)`           |
 | `tags`     | none; comma-separated, added to each trace |
+| `environment` | `sdk-experiment`; the Langfuse environment of traces and scores |
+| `metadata` | none; a JSON object or `key:value,key:value`, added to the trace, run and score metadata |
 | `base_url` | `LANGFUSE_BASE_URL`                       |
 
 To send a job that already ran:
@@ -56,6 +58,22 @@ harbor-langfuse export jobs/<job-name>
 ```
 
 The command exits with a non-zero status if a trial could not be sent; the other trials are still sent.
+
+## Adapt it to your verifiers
+
+Subclass the plugin to change what goes on the scores, and register the subclass as your own Harbor plugin:
+
+```python
+from harbor_langfuse import LangfusePlugin
+
+
+class MyLangfusePlugin(LangfusePlugin):
+    def score_comment(self, trial_dir):  # comment on the reward scores; default: the test results
+        return (trial_dir / "verifier" / "summary.txt").read_text()
+
+    def extra_scores(self, trial_dir):  # more scores on the trial's trace; default: none
+        return [{"name": "verdict", "value": "pass", "dataType": "CATEGORICAL"}]
+```
 
 ## What you see per agent
 

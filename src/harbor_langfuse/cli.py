@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from .client import LangfuseClient, LangfuseError
-from .export import export_trial, job_name_of, run_scores, trial_dirs
+from .export import export_trial, job_name_of, parse_metadata, run_scores, trial_dirs
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -18,6 +18,8 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--dataset", help="Langfuse dataset name (default: the trials' Harbor dataset)")
     e.add_argument("--run-name", help="experiment run name (default: <job> (<agent>, <model>))")
     e.add_argument("--tags", default="", help="comma-separated trace tags")
+    e.add_argument("--environment", help="Langfuse environment (default: sdk-experiment)")
+    e.add_argument("--metadata", default="", help='trace and run metadata: a JSON object or "key:value,key:value"')
     args = p.parse_args(argv)
     for job_dir in args.job_dirs:
         if not job_dir.is_dir():
@@ -45,6 +47,7 @@ def main(argv: list[str] | None = None) -> int:
         for trial in trials:
             try:
                 ex = export_trial(client, trial, job_name=name, dataset=args.dataset, run_name=args.run_name,
+                                  environment=args.environment, metadata=parse_metadata(args.metadata),
                                   tags=tags, ensure_dataset=ensure)
             except Exception as exc:  # noqa: BLE001 - one broken trial should not stop the rest
                 failures += 1
@@ -54,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{ex.trial}: trace {ex.trace_id} -> run '{ex.experiment_name}' {ex.rewards or ex.error or ''}")
     if exports:
         try:
-            run_scores(client, exports)
+            run_scores(client, exports, args.environment)
         except LangfuseError as exc:
             failures += 1
             print(f"harbor-langfuse: run scores failed: {exc}", file=sys.stderr)

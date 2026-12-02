@@ -510,10 +510,41 @@ def _ensure_item(client: LangfuseClient, ex: TrialExport, task_text: str | None,
                        {"task": ex.task, "instruction": instruction} if instruction else {"task": ex.task}, metadata)
 
 
+def parse_metadata(value) -> dict[str, str]:
+    """A dict, a JSON object string, or "key:value,key:value" (Harbor parses --pk values as JSON)."""
+    if not value:
+        return {}
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            value = parsed
+        else:
+            pairs = (p.partition(":") for p in value.split(","))
+            return {k.strip(): v.strip() for k, _, v in pairs if k.strip() and v.strip()}
+    if not isinstance(value, dict):
+        return {}
+    return {str(k): str(v) for k, v in value.items() if v is not None and str(v) != ""}
+
+
+_DEFAULT = object()
+
+
 def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_id: str | None = None,
                  dataset: str | None = None, run_name: str | None = None, tags: list[str] | None = None,
-                 ensure_dataset=None) -> TrialExport:
-    """Sends one finished trial to Langfuse and returns what was sent."""
+                 ensure_dataset=None, environment: str | None = None, metadata: dict | None = None,
+                 comment=_DEFAULT, extra_scores=None) -> TrialExport:
+    """Sends one finished trial to Langfuse and returns what was sent.
+
+    environment   Langfuse environment of the trace and scores (default: sdk-experiment)
+    metadata      added to the trace metadata, the experiment run metadata and the score metadata
+    comment       comment on the reward scores; default: the verifier's test results
+    extra_scores  more score bodies (name, value, ...) for the trial; they are posted on its trace
+    """
+    environment = environment or EXPERIMENT_ENVIRONMENT
+    metadata = {str(k): v for k, v in (metadata or {}).items() if v is not None}
     result = json.loads((trial_dir / "result.json").read_text())
     ex = _summarize(result, trial_dir, job_name, job_id, dataset, run_name)
     exc = result.get("exception_info") or {}
@@ -548,7 +579,8 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
                  {"harbor_task": ex.task, "harbor_dataset": result.get("source"),
                   "task_checksum": result.get("task_checksum")})
 
-    meta = {"skills": [k["name"] + (f"@{k['version']}" if "version" in k else "") for k in skills] or None,
+    meta = {**metadata,
+            "skills": [k["name"] + (f"@{k['version']}" if "version" in k else "") for k in skills] or None,
             "harbor_job": job_name, "harbor_trial": ex.trial, "harbor_task": ex.task, "agent": ex.agent,
             "model": ex.model, "agent_version": (result.get("agent_info") or {}).get("version"),
             **{f"reward_{k}": v for k, v in ex.rewards.items()}}
@@ -566,7 +598,7 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
     _set(root, "langfuse.trace.tags", ["harbor", ex.agent, *(tags or [])])
     ex.trace_id, ex.root_observation_id = root.trace_id.hex(), root.span_id.hex()
     experiment_attrs = {
-        "langfuse.environment": EXPERIMENT_ENVIRONMENT,
+        "langfuse.environment": environment,
         "langfuse.experiment.id": ex.experiment_id,
         "langfuse.experiment.name": ex.experiment_name,
         "langfuse.experiment.dataset.id": dataset_id,
@@ -575,6 +607,7 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
         "langfuse.experiment.metadata.harbor_job": job_name,
         "langfuse.experiment.metadata.agent": ex.agent,
         "langfuse.experiment.metadata.model": ex.model,
+        **{f"langfuse.experiment.metadata.{k}": v for k, v in metadata.items()},
     }
     if skills:
         experiment_attrs["langfuse.experiment.metadata.skills"] = ", ".join(
@@ -584,21 +617,27 @@ def export_trial(client: LangfuseClient, trial_dir: Path, *, job_name: str, job_
             _set(s, k, v)
     client.send_spans(rs)
 
-    score = {"traceId": ex.trace_id, "observationId": ex.root_observation_id, "environment": EXPERIMENT_ENVIRONMENT}
-    comment = verifier_comment(trial_dir) if ex.rewards else None
+    score = {"traceId": ex.trace_id, "observationId": ex.root_observation_id, "environment": environment}
+    score_meta = {**metadata, "harbor_trial": ex.trial, "harbor_task": ex.task}
+    if comment is _DEFAULT:
+        comment = verifier_comment(trial_dir) if ex.rewards else None
     for name, value in ex.rewards.items():
         body = {**score, "id": str(uuid.uuid5(NAMESPACE, f"{ex.trial}\n{name}")), "name": name, "value": value,
-                "metadata": {"harbor_trial": ex.trial, "harbor_task": ex.task}}
+                "metadata": score_meta}
         if comment:
             body["comment"] = comment
         client.score(body)
     if exc:
         client.score({**score, "id": str(uuid.uuid5(NAMESPACE, f"{ex.trial}\ntrial_error")), "name": "trial_error",
                       "value": 1, "dataType": "BOOLEAN", "comment": _error_message(exc, 500)})
+    for extra in extra_scores or []:
+        name = extra["name"]
+        client.score({**score, "id": str(uuid.uuid5(NAMESPACE, f"{ex.trial}\n{name}")), "metadata": score_meta,
+                      **extra})
     return ex
 
 
-def run_scores(client: LangfuseClient, exports: list[TrialExport]) -> list[dict]:
+def run_scores(client: LangfuseClient, exports: list[TrialExport], environment: str | None = None) -> list[dict]:
     """Run-level scores per experiment: the mean of each reward over the run's trials, and the error rate."""
     out = []
     for run_id in sorted({e.experiment_id for e in exports}):
@@ -609,6 +648,7 @@ def run_scores(client: LangfuseClient, exports: list[TrialExport]) -> list[dict]
         scores["error_rate"] = sum(1 for e in mine if e.error) / len(mine)
         for name, value in scores.items():
             body = {"id": str(uuid.uuid5(NAMESPACE, f"{run_id}\n{name}")), "datasetRunId": run_id, "name": name,
+                    "environment": environment or EXPERIMENT_ENVIRONMENT,
                     "value": value, "metadata": {"trials": len(mine)}}
             client.score(body)
             out.append(body)
@@ -626,4 +666,4 @@ def trial_dirs(job_dir: Path) -> list[Path]:
     return sorted(d for d in job_dir.iterdir() if d.is_dir() and (d / "result.json").exists())
 
 
-__all__ = ["TrialExport", "export_trial", "summarize_trial", "run_scores", "item_id_for", "experiment_id_for", "trial_dirs", "job_name_of"]
+__all__ = ["TrialExport", "export_trial", "parse_metadata", "summarize_trial", "run_scores", "item_id_for", "experiment_id_for", "trial_dirs", "job_name_of"]
